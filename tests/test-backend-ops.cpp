@@ -3595,6 +3595,46 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused residual-add + rms_norm * weight)
+struct test_add_rms_norm_mul : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "ADD_RMS_NORM_MUL"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR3(type, ne, eps); }
+
+    test_add_rms_norm_mul(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {64, 5, 4, 3}, float eps = 1e-6f)
+        : type(type), ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_param(a); ggml_set_name(a, "a");
+        ggml_set_param(b); ggml_set_name(b, "b");
+
+        // The mul weight must already be "used" (here: b, also an add operand), otherwise a fresh leaf
+        // becomes an OP_NONE node between rms_norm and mul and breaks the contiguous {ADD,RMS_NORM,MUL}
+        // pattern. 'add' (the residual) is consumed by the norm AND the trailing add, mimicking a
+        // transformer residual, so the fusion (which writes the residual back) actually fires.
+        ggml_tensor * add = ggml_add(ctx, a, b);
+        ggml_set_name(add, "add");
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, add, eps), b);
+        ggml_set_name(norm, "norm");
+        ggml_tensor * out = ggml_add(ctx, norm, add);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_RMS_NORM (fused operation)
 struct test_add_rms_norm : public test_case {
     const ggml_type type;
@@ -6531,6 +6571,46 @@ struct test_l2_norm : public test_case {
     }
 };
 
+// two GGML_OP_L2_NORM (deltanet q/k pair): two L2_NORMs of same-shape views, separated by the k view
+struct test_l2_norm_pair : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne; // per-half (q and k each)
+    const float eps;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "L2_NORM_PAIR"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR3(type, ne, eps); }
+
+    test_l2_norm_pair(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 16, 2, 1}, float eps = 1e-6f)
+        : type(type), ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // base stacks q and k along dim1; q/k are views of it, like the deltanet conv output
+        const std::array<int64_t, 4> bne = {ne[0], ne[1]*2, ne[2], ne[3]};
+        ggml_tensor * base = ggml_new_tensor(ctx, type, 4, bne.data());
+        ggml_set_param(base); ggml_set_name(base, "base");
+
+        ggml_tensor * q = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3],
+            base->nb[1], base->nb[2], base->nb[3], 0);
+        ggml_tensor * qn = ggml_l2_norm(ctx, q, eps);
+        ggml_set_name(qn, "qn");
+        ggml_tensor * k = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3],
+            base->nb[1], base->nb[2], base->nb[3], ne[1]*base->nb[1]);
+        ggml_tensor * kn = ggml_l2_norm(ctx, k, eps);
+        ggml_set_name(kn, "kn");
+        ggml_tensor * out = ggml_add(ctx, qn, kn);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_ACC
 struct test_acc : public test_case {
     const ggml_type type;
@@ -8694,6 +8774,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false, true));
+            test_cases.emplace_back(new test_l2_norm_pair(GGML_TYPE_F32, { n, 16, 2, 1 }, eps));
         }
     }
 
@@ -8708,6 +8789,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
             test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
+            test_cases.emplace_back(new test_add_rms_norm_mul(GGML_TYPE_F32, { n, 5, 4, 3 }, eps));
+            test_cases.emplace_back(new test_add_rms_norm_mul(GGML_TYPE_F32, { n, 1, 1, 1 }, eps));
         }
     }
     for (uint32_t n : {1, 511, 1025, 8192, 33*512}) {

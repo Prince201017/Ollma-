@@ -703,6 +703,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    // release the producer-side q8_1 fusion buffers (last graph's) before the pools they were allocated
+    // from are destroyed, otherwise the pool destructor asserts on the outstanding allocations.
+    prequant_q8_1_reset();
+
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -3133,6 +3137,26 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static bool ggml_cuda_norm_feeds_quant_mmvq(const ggml_cgraph * cgraph, int mul_idx,
+                                            const ggml_tensor * mul_out, int64_t & ncols_padded) {
+    if (ggml_nrows(mul_out) != 1 || mul_out->ne[0] % QK8_1 != 0) { // single-token only: one q8_1 row
+        return false;
+    }
+    for (int j = mul_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * s1 = n->src[1];
+        const bool matches = s1 == mul_out || (s1 && s1->view_src == mul_out);
+        if (matches && n->src[0] && ggml_is_quantized(n->src[0]->type) && s1->type == GGML_TYPE_F32) {
+            ncols_padded = GGML_PAD(mul_out->ne[0], MATRIX_ROW_PADDING);
+            return true;
+        }
+    }
+    return false;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -3751,6 +3775,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL }, { i + 1 })) {
+        ggml_tensor * mm_node  = node;
+        ggml_tensor * mul_node = cgraph->nodes[i + 1];
+        ggml_tensor * weights  = (mul_node->src[0] == mm_node) ? mul_node->src[1] :
+                                 (mul_node->src[1] == mm_node) ? mul_node->src[0] : nullptr;
+        const bool weights_ok = weights && weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) &&
+                                weights->ne[0] == 1 && weights->ne[1] == mm_node->ne[1] &&
+                                weights->ne[2] == mm_node->ne[2] && weights->ne[3] == mm_node->ne[3];
+        int out_nodes[] = { i + 1 };
+        if (weights_ok && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.dst_scale = weights;
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm_node->src[0], mm_node->src[1], mm_node->src[2], mul_node, &fusion_data);
+            return 1;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -3817,8 +3860,72 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // pair the deltanet q/k L2-norms: they are adjacent siblings separated by a no-op VIEW of k
+    // (L2_NORM(q) -> VIEW(k) -> L2_NORM(k)), so normalize both in one dispatch.
+    if (node->op == GGML_OP_L2_NORM && i + 2 < cgraph->n_nodes) {
+        ggml_tensor * l2q = node;
+        ggml_tensor * mid = cgraph->nodes[i + 1];
+        ggml_tensor * l2k = cgraph->nodes[i + 2];
+        if (mid->op == GGML_OP_VIEW && l2k->op == GGML_OP_L2_NORM && l2k->src[0] == mid &&
+                l2q->src[0] && l2q->src[0]->type == GGML_TYPE_F32 && l2k->src[0]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(l2q) && ggml_is_contiguous(l2k) && ggml_are_same_shape(l2q, l2k) &&
+                memcmp(l2q->op_params, l2k->op_params, sizeof(float)) == 0) {
+            ggml_cuda_op_l2_norm_pair(*cuda_ctx, l2q, l2k);
+            return 2; // skip the view and the k L2_NORM
+        }
+    }
+
+    // fused residual-add + rms_norm * mul: the pre-norm residual ADD -> RMS_NORM -> MUL that transformer
+    // blocks emit. The dedicated kernel writes the residual sum back for the downstream residual.
+    if (node->op == GGML_OP_ADD &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 })) {
+        ggml_tensor * add_node = node;
+        ggml_tensor * rms_node = cgraph->nodes[i + 1];
+        ggml_tensor * mul_node = cgraph->nodes[i + 2];
+        const ggml_tensor * a = add_node->src[0];
+        const ggml_tensor * b = add_node->src[1];
+        const bool ok = rms_node->src[0] == add_node && a && b &&
+                        a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(add_node) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                        ggml_are_same_shape(a, b) && ggml_are_same_shape(a, add_node);
+        // The kernel reads a[col]/b[col] then writes the residual sum in the same output pass, so an
+        // in-place add (add_node aliasing a or b) is safe; the only unsafe overlap is the norm output
+        // (mul_node) clobbering the residual sum (add_node), which is consumed downstream.
+        auto overlaps = [](const ggml_tensor * x, const ggml_tensor * y) {
+            const int64_t xs = (int64_t) x->data, xe = xs + ggml_nbytes(x);
+            const int64_t ys = (int64_t) y->data, ye = ys + ggml_nbytes(y);
+            return (ys <= xs && xs < ye) || (xs <= ys && ys < xe);
+        };
+        if (ok && !overlaps(mul_node, add_node)) {
+            int64_t ncols_padded = 0;
+            if (ggml_cuda_norm_feeds_quant_mmvq(cgraph, i + 2, mul_node, ncols_padded)) {
+                const size_t buf_sz = (size_t) (ncols_padded / QK8_1) * sizeof(block_q8_1);
+                auto buf = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), buf_sz);
+                void * q8_ptr = buf->get();
+                ggml_cuda_op_rms_norm_fused_prev_add(*cuda_ctx, rms_node, mul_node, add_node, q8_ptr, ncols_padded);
+                cuda_ctx->prequant_q8_1_map[mul_node] = { q8_ptr, mul_node->ne[0], ncols_padded };
+                cuda_ctx->prequant_q8_1_bufs.push_back(std::move(buf));
+            } else {
+                ggml_cuda_op_rms_norm_fused_prev_add(*cuda_ctx, rms_node, mul_node, add_node, nullptr, 0);
+            }
+            return 2;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul_out = cgraph->nodes[i + 1];
+
+        int64_t ncols_padded = 0;
+        if (ggml_cuda_norm_feeds_quant_mmvq(cgraph, i + 1, mul_out, ncols_padded)) {
+            const size_t buf_sz = (size_t) (ncols_padded / QK8_1) * sizeof(block_q8_1); // single row
+            auto buf = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), buf_sz);
+            void * q8_ptr = buf->get();
+            ggml_cuda_op_rms_norm_fused_q8(*cuda_ctx, node, mul_out, q8_ptr, ncols_padded);
+            cuda_ctx->prequant_q8_1_map[mul_out] = { q8_ptr, mul_out->ne[0], ncols_padded };
+            cuda_ctx->prequant_q8_1_bufs.push_back(std::move(buf));
+        } else {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul_out);
+        }
         return 1;
     }
 
@@ -4087,6 +4194,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    cuda_ctx->prequant_q8_1_reset();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
